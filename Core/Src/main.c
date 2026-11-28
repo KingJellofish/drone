@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <stdlib.h>
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -92,6 +93,9 @@ uint8_t gps_config_payload[] = {
 };
 
 uint8_t rx_address[5] = {
+  0x6A, 0x65, 0x6C, 0x6C, 0x79 // jelly
+};
+uint8_t tx_address[5] = {
   0x6A, 0x65, 0x6C, 0x6C, 0x79 // jelly
 };
 
@@ -282,6 +286,10 @@ void NRF_WriteRegister(uint8_t reg, uint8_t value) {
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
 }
 
+static void NRF_ClearInterrupts(void) {
+  NRF_WriteRegister(0x07, 0x70); /* RX_DR, TX_DS, MAX_RT clear on write-1. */
+}
+
 void NRF_WriteRegisterBytes(uint8_t reg, uint8_t *data, uint8_t length) {
   uint8_t command = (reg & 0x1F) | 0x20;
 
@@ -292,12 +300,78 @@ void NRF_WriteRegisterBytes(uint8_t reg, uint8_t *data, uint8_t length) {
 }
 
 void NRF_ReadPayload(uint8_t *buffer, uint8_t length) {
-  uint8_t command = 0x61;
+  uint8_t command = 0x61; // receive RX
 
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
   HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
   HAL_SPI_Receive(&hspi3, buffer, length, HAL_MAX_DELAY);
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
+}
+
+void NRF_WritePayload(uint8_t *buffer, uint8_t length) {
+  uint8_t command = 0xA0; // write TX
+
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
+  HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
+  HAL_SPI_Transmit(&hspi3, buffer, length, HAL_MAX_DELAY);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
+}
+
+void NRF_Transmit(uint8_t *buffer, uint8_t length) {
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
+
+  NRF_ClearInterrupts();
+  NRF_WritePayload(buffer, length);
+
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
+
+  char print_buffer[35];
+  size_t pos = 0;
+
+  for (size_t i = 0; i < 16; ++i) {
+    pos += snprintf(print_buffer + pos, sizeof print_buffer - pos, "%02X", (unsigned)buffer[i]);
+  }
+
+  snprintf(print_buffer + pos, sizeof print_buffer - pos, "\r\n");
+  debug_print(print_buffer);
+}
+
+uint8_t NRF_WaitForTX(void) {
+  uint8_t status;
+
+  do {
+    status = NRF_ReadRegister(0x07);
+  } while (!(status & (1 << 5)) && !(status & (1 << 4)));
+
+  NRF_ClearInterrupts();
+
+  return (status & (1 << 5)) != 0;
+}
+
+void NRF_ConfigureReceiver() {
+  NRF_WriteRegister(0x00, 0x0F);
+  NRF_WriteRegister(0x01, 0x01);
+  NRF_WriteRegister(0x02, 0x01);
+  NRF_WriteRegister(0x03, 0x03);
+  NRF_WriteRegister(0x04, 0x23);
+  NRF_WriteRegister(0x05, 0x4C);
+  NRF_WriteRegister(0x06, 0x06);
+  NRF_WriteRegisterBytes(0x0A, rx_address, sizeof(rx_address));
+  NRF_WriteRegister(0x11, 0x10);
+  NRF_ClearInterrupts();
+}
+
+void NRF_ConfigureTransmitter() {
+  NRF_WriteRegister(0x00, 0x0E); // TX mode
+  NRF_WriteRegister(0x01, 0x01);
+  NRF_WriteRegister(0x03, 0x03);
+  NRF_WriteRegister(0x04, 0x23);
+  NRF_WriteRegister(0x05, 0x4C);
+  NRF_WriteRegister(0x06, 0x06);
+  NRF_WriteRegisterBytes(0x0A, rx_address, sizeof(rx_address));
+  NRF_WriteRegisterBytes(0x10, tx_address, sizeof(tx_address));
 }
 
 static uint8_t NRF_ReadStatus(void) {
@@ -309,8 +383,19 @@ static uint8_t NRF_ReadStatus(void) {
   return status;
 }
 
-static void NRF_ClearInterrupts(void) {
-  NRF_WriteRegister(0x07, 0x70); /* RX_DR, TX_DS, MAX_RT clear on write-1. */
+uint32_t num_packets = 0;
+uint8_t tx_payload[16];
+void NRF_GenerateRandomPayload(void) {
+  num_packets++;
+
+  tx_payload[0] = (uint8_t)(num_packets >> 24);
+  tx_payload[1] = (uint8_t)(num_packets >> 16);
+  tx_payload[2] = (uint8_t)(num_packets >> 8);
+  tx_payload[3] = (uint8_t)(num_packets);
+
+  for (int i = 0; i < 12; i++) {
+    tx_payload[i + 4] = (uint8_t)(rand() % 256);
+  }
 }
 
 /* USER CODE END PV */
@@ -458,16 +543,8 @@ int main(void)
   BMP581_WriteRegister(0x36, 0x40);
   BMP581_WriteRegister(0x37, 0x01);
 
-  NRF_WriteRegister(0x00, 0x0F);
-  NRF_WriteRegister(0x01, 0x01);
-  NRF_WriteRegister(0x02, 0x01);
-  NRF_WriteRegister(0x03, 0x03);
-  NRF_WriteRegister(0x04, 0x23);
-  NRF_WriteRegister(0x05, 0x4C);
-  NRF_WriteRegister(0x06, 0x06);
-  NRF_WriteRegisterBytes(0x0A, rx_address, sizeof(rx_address));
-  NRF_WriteRegister(0x11, 0x10);
-  NRF_ClearInterrupts();
+  NRF_ConfigureReceiver();
+  // NRF_ConfigureTransmitter();
 
   gps_status = Send_UBX_Frame(gps_config_payload, sizeof(gps_config_payload));
 
@@ -502,22 +579,27 @@ int main(void)
 
   /* CE is wired to PC1 in this project; high enables continuous RX. */
   // HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
-  
-  /*
-  if (GPS_StartRx() != HAL_OK) {
-    debug_print("Receive to Idle DMA failed\r\n");
-    Error_Handler();
-  } else {
-    debug_print("Receive to Idle DMA succeeded\r\n");
-  }
-  HAL_Delay(2000);
-  */
 
   //char buffer[128];
   //snprintf(buffer, sizeof(buffer), "Hello world! Testing serial output.\r\n");
   //debug_print(buffer);
 
   debug_print("Hello world! Testing serial output.\r\n");
+  HAL_Delay(2000);
+
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
+  HAL_Delay(1000);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
+
+  HAL_Delay(1000);
+  if (GPS_StartRx() != HAL_OK) {
+    debug_print("Receive to Idle DMA failed\r\n");
+    Error_Handler();
+  } else {
+    debug_print("Receive to Idle DMA succeeded\r\n");
+  }
   HAL_Delay(2000);
 
   /* USER CODE END 2 */
@@ -624,7 +706,7 @@ int main(void)
       debug_print(buffer);
     }
     */
-
+    // receiver code
     /*
     uint8_t status = NRF_ReadStatus();
     if ((status & 0x40U) != 0U) { // RX_DR
@@ -640,11 +722,16 @@ int main(void)
         debug_print(line);
       }
       NRF_ClearInterrupts();
-
-      debug_print("We are running!\r\n");
     }
     */
+    // transmitter code
     /*
+    NRF_GenerateRandomPayload();
+    NRF_Transmit(tx_payload, 16);
+
+    HAL_Delay(500);
+    */
+    
     if (gps_rx_ready) {
       uint16_t size;
 
@@ -687,55 +774,7 @@ int main(void)
                (unsigned int)gps_last_rx_size, (int)gps_status);
       debug_print(status_buffer);
     }
-    */
     
-    uint8_t gps_byte;
-
-    HAL_StatusTypeDef status =
-        HAL_UART_Receive(&huart6, &gps_byte, 1, 1000);
-
-    if (status == HAL_OK)
-    {
-        char msg[16];
-        snprintf(msg, sizeof(msg), "%02X\r\n", gps_byte);
-        debug_print(msg);
-    }
-    else if (status == HAL_TIMEOUT)
-    {
-        debug_print("UART timeout\r\n");
-    }
-    else
-    {
-        debug_print("UART receive error\r\n");
-    }
-
-    /*
-    HAL_StatusTypeDef status = HAL_UART_Receive(&huart6, &test_byte, 1, 1000);
-
-    if (status == HAL_OK) {
-      char msg[10];
-      snprintf(msg, sizeof(msg), "%02X\r\n", test_byte);
-      debug_print(msg);
-    } else if (status == HAL_TIMEOUT) {
-      debug_print("UART timeout\r\n");
-    } else {
-      debug_print("UART receive error\r\n");
-    }
-    */
-    /*
-    char debug_buffer[96];
-
-    snprintf(
-        debug_buffer,
-        sizeof(debug_buffer),
-        "UART State: 0x%02X | UART Error: 0x%08lX | DMA Count: %lu\r\n",
-        (unsigned int)HAL_UART_GetState(&huart6),
-        (unsigned long)HAL_UART_GetError(&huart6),
-        (unsigned long)__HAL_DMA_GET_COUNTER(huart6.hdmarx)
-    );
-
-    debug_print(debug_buffer);
-    */
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
@@ -1126,10 +1165,11 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_13|GPIO_PIN_15, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4|GPIO_PIN_15, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14, GPIO_PIN_RESET);

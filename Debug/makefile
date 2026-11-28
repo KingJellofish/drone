@@ -64,8 +64,8 @@ all: main-build
 main-build: DroneTest3.elf secondary-outputs
 
 # Tool invocations
-DroneTest3.elf DroneTest3.map: $(OBJS) $(USER_OBJS) /Users/jeremy/Documents/DroneTest3/STM32F411RETX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "DroneTest3.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"/Users/jeremy/Documents/DroneTest3/STM32F411RETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="DroneTest3.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+DroneTest3.elf DroneTest3.map: $(OBJS) $(USER_OBJS) /Users/jeremy/Documents/DroneTest3/drone/STM32F411RETX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "DroneTest3.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"/Users/jeremy/Documents/DroneTest3/drone/STM32F411RETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="DroneTest3.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 
