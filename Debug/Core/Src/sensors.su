@@ -1,0 +1,8 @@
+../Core/Src/sensors.c:31:19:BMP581_ReadPressure	40	static
+../Core/Src/sensors.c:48:19:BMP581_ReadChipID	32	static
+../Core/Src/sensors.c:63:19:BMP581_WriteRegister	24	static
+../Core/Src/sensors.c:75:6:Configure_Sensors	24	static
+../Core/Src/sensors.c:160:6:Run_Magnetometer	160	static
+../Core/Src/sensors.c:187:6:Run_Gyro	168	static
+../Core/Src/sensors.c:218:6:Run_Accel	168	static
+../Core/Src/sensors.c:249:6:Run_Barometer	32	static

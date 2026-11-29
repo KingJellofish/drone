@@ -1,0 +1,14 @@
+../Core/Src/radio.c:13:9:NRF_ReadRegister	1
+../Core/Src/radio.c:25:6:NRF_WriteRegister	1
+../Core/Src/radio.c:35:13:NRF_ClearInterrupts	1
+../Core/Src/radio.c:39:6:NRF_WriteRegisterBytes	1
+../Core/Src/radio.c:48:6:NRF_ReadPayload	1
+../Core/Src/radio.c:57:6:NRF_WritePayload	1
+../Core/Src/radio.c:66:6:NRF_Transmit	2
+../Core/Src/radio.c:87:9:NRF_WaitForTX	3
+../Core/Src/radio.c:99:6:NRF_ConfigureReceiver	1
+../Core/Src/radio.c:112:6:NRF_ConfigureTransmitter	1
+../Core/Src/radio.c:123:6:Configure_Radio	3
+../Core/Src/radio.c:131:16:NRF_ReadStatus	1
+../Core/Src/radio.c:142:6:NRF_GenerateRandomPayload	2
+../Core/Src/radio.c:155:6:Run_Radio	7

@@ -18,11 +18,14 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "sensors.h"
+#include "radio.h"
+#include "gps.h"
+#include "usb.h"
+
 #include "usb_device.h"
 #include "usbd_cdc_if.h"
 
-#include "ssd1306.h"
-#include "fonts.h"
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
@@ -40,9 +43,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
-#define GPS_RX_BUFFER_SIZE 128
-#define MAX_UBX_PAYLOAD 128
 
 /* USER CODE END PD */
 
@@ -65,337 +65,26 @@ UART_HandleTypeDef huart6;
 DMA_HandleTypeDef hdma_usart6_rx;
 
 /* USER CODE BEGIN PV */
-uint8_t mag[6];
-uint8_t gyro[6];
-uint8_t accel[6];
 
-uint8_t bar[3];
+void Startup() {
+    HAL_Delay(2000);
+    debug_print("Hello world! Initiating startup sequence.\r\n");
+    HAL_Delay(2000);
 
-uint8_t gps_rx_buffer[GPS_RX_BUFFER_SIZE];
-volatile uint8_t gps_rx_ready = 0;
-volatile uint16_t gps_rx_size = 0;
-volatile uint32_t gps_uart_error = 0;
-uint8_t test_byte;
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_RESET); // GPS_RST
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET); // RF_EN
+    HAL_Delay(1000);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
 
-uint8_t gps_config_payload[] = {
-  // VALSET header
-  0x00, // Version
-  0x01, // Layers: RAM
-  0x00, 0x00, //  Reserved
-
-  // CFG-UART1OUTPROT-UBX = 1
-  0x01, 0x00, 0x74, 0x10,
-  0x01, // true
-
-  // CFG-MSGOUT-UBX_NAV_PVT_UART1 = 1
-  0x07, 0x00, 0x91, 0x20,
-  0x01 // true
-};
-
-uint8_t rx_address[5] = {
-  0x6A, 0x65, 0x6C, 0x6C, 0x79 // jelly
-};
-uint8_t tx_address[5] = {
-  0x6A, 0x65, 0x6C, 0x6C, 0x79 // jelly
-};
-
-// magnetometer config
-uint8_t mag_config1 = 0x7C;
-uint8_t mag_config2 = 0x00;
-uint8_t mag_config3 = 0x00;
-uint8_t mag_config4 = 0x0C;
-uint8_t mag_config5 = 0x40;
-
-// gyro config
-uint8_t gyro_config1 = 0x40;
-
-// accel config
-uint8_t accel_config1 = 0x40;
-
-// IMU shared config
-uint8_t shared_config1 = 0x44;
-
-HAL_StatusTypeDef mag_status;
-HAL_StatusTypeDef gyro_status;
-HAL_StatusTypeDef accel_status;
-HAL_StatusTypeDef bar_status;
-HAL_StatusTypeDef gps_status;
-
-extern USBD_HandleTypeDef hUsbDeviceFS;
-
-void debug_print(const char* message) {
-  static uint8_t tx_buf[256];
-  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceFS.pClassData;
-  uint32_t start = HAL_GetTick();
-
-  if (hcdc == NULL) {
-    return;
-  }
-  while (hcdc->TxState != 0) {
-    if (HAL_GetTick() - start > 20) {
-      return;
+    HAL_Delay(1000);
+    if (GPS_StartRx() != HAL_OK) {
+      debug_print("Receive to Idle DMA failed\r\n");
+      Error_Handler();
+    } else {
+      debug_print("Receive to Idle DMA succeeded\r\n");
     }
-  }
-
-  size_t len = strlen(message);
-  if (len > sizeof(tx_buf)) {
-    len = sizeof(tx_buf);
-  }
-  memcpy(tx_buf, message, len);
-  CDC_Transmit_FS(tx_buf, (uint16_t)len);
-}
-
-HAL_StatusTypeDef BMP581_ReadPressure(uint8_t *data) {
-  uint8_t tx[5] = {0x20 | 0x80, 0, 0, 0, 0};
-  uint8_t rx[5] = {0};
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-  HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi1, tx, rx, sizeof(tx), 100);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-
-  if (status == HAL_OK) {
-    data[0] = rx[2];
-    data[1] = rx[3];
-    data[2] = rx[4];
-  }
-
-  return status;
-}
-
-HAL_StatusTypeDef BMP581_ReadChipID(uint8_t *chip_id) {
-  uint8_t tx[3] = {0x01 | 0x80, 0, 0};
-  uint8_t rx[3] = {0};
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-  HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi1, tx, rx, sizeof(tx), 100);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-
-  if (status == HAL_OK) {
-    *chip_id = rx[2];
-  }
-
-  return status;
-}
-
-HAL_StatusTypeDef BMP581_WriteRegister(uint8_t reg, uint8_t data) {
-  uint8_t tx[2] = {reg, data};
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-
-  HAL_StatusTypeDef status = HAL_SPI_Transmit(&hspi1, tx, 2, 100);
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-  
-  return status;
-}
-
-volatile uint32_t gps_error_count = 0;
-volatile uint32_t gps_bytes_total = 0;
-volatile uint16_t gps_last_rx_size = 0;
-volatile HAL_StatusTypeDef gps_rx_start_status = HAL_ERROR;
-
-static HAL_StatusTypeDef GPS_StartRx(void) {
-  HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart6, gps_rx_buffer, GPS_RX_BUFFER_SIZE);
-  if (status == HAL_OK) {
-    __HAL_DMA_DISABLE_IT(&hdma_usart6_rx, DMA_IT_HT);
-  }
-  gps_rx_start_status = status;
-  return status;
-}
-
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
-  if (huart->Instance == USART6) {
-    gps_rx_size = Size;
-    gps_last_rx_size = Size;
-    gps_bytes_total += Size;
-    gps_rx_ready = 1;
-  }
-}
-
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
-  if (huart->Instance == USART6) {
-    // gps_uart_error = HAL_UART_GetError(huart);
-    gps_uart_error |= HAL_UART_GetError(huart);
-    gps_error_count++;
-    GPS_StartRx();
-  }
-}
-
-HAL_StatusTypeDef Send_UBX_Frame(const uint8_t *payload, uint16_t payload_len) {
-    if (payload_len > MAX_UBX_PAYLOAD) {
-        return HAL_ERROR;
-    }
-
-    uint8_t frame[2 + 1 + 1 + 2 + MAX_UBX_PAYLOAD + 2];
-
-    uint16_t i = 0;
-
-    // Synchronization characters
-    frame[i++] = 0xB5;
-    frame[i++] = 0x62;
-
-    // Class and ID: UBX-CFG-VALSET
-    frame[i++] = 0x06;
-    frame[i++] = 0x8A;
-
-    // Payload length (little-endian)
-    frame[i++] = payload_len & 0xFF;
-    frame[i++] = (payload_len >> 8) & 0xFF;
-
-    // Payload
-    for (uint16_t j = 0; j < payload_len; j++) {
-        frame[i++] = payload[j];
-    }
-
-    // Calculate UBX checksum
-    uint8_t ck_a = 0;
-    uint8_t ck_b = 0;
-
-    // Checksum covers class, ID, length, and payload.
-    // It excludes the two synchronization bytes.
-    for (uint16_t j = 2; j < i; j++) {
-        ck_a += frame[j];
-        ck_b += ck_a;
-    }
-
-    frame[i++] = ck_a;
-    frame[i++] = ck_b;
-
-    return HAL_UART_Transmit(&huart6, frame, i, 1000);
-}
-
-uint8_t NRF_ReadRegister(uint8_t reg) {
-  uint8_t command = reg & 0x1F;
-  uint8_t value = 0;
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-  HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
-  HAL_SPI_Receive(&hspi3, &value, 1, HAL_MAX_DELAY);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-
-  return value;
-}
-
-void NRF_WriteRegister(uint8_t reg, uint8_t value) {
-  uint8_t buffer[2] = {
-    (reg & 0x1F) | 0x20, value
-  };
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-  HAL_SPI_Transmit(&hspi3, buffer, 2, HAL_MAX_DELAY);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-}
-
-static void NRF_ClearInterrupts(void) {
-  NRF_WriteRegister(0x07, 0x70); /* RX_DR, TX_DS, MAX_RT clear on write-1. */
-}
-
-void NRF_WriteRegisterBytes(uint8_t reg, uint8_t *data, uint8_t length) {
-  uint8_t command = (reg & 0x1F) | 0x20;
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-  HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
-  HAL_SPI_Transmit(&hspi3, data, length, HAL_MAX_DELAY);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-}
-
-void NRF_ReadPayload(uint8_t *buffer, uint8_t length) {
-  uint8_t command = 0x61; // receive RX
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-  HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
-  HAL_SPI_Receive(&hspi3, buffer, length, HAL_MAX_DELAY);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-}
-
-void NRF_WritePayload(uint8_t *buffer, uint8_t length) {
-  uint8_t command = 0xA0; // write TX
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-  HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
-  HAL_SPI_Transmit(&hspi3, buffer, length, HAL_MAX_DELAY);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-}
-
-void NRF_Transmit(uint8_t *buffer, uint8_t length) {
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
-
-  NRF_ClearInterrupts();
-  NRF_WritePayload(buffer, length);
-
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
-  HAL_Delay(1);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
-
-  char print_buffer[35];
-  size_t pos = 0;
-
-  for (size_t i = 0; i < 16; ++i) {
-    pos += snprintf(print_buffer + pos, sizeof print_buffer - pos, "%02X", (unsigned)buffer[i]);
-  }
-
-  snprintf(print_buffer + pos, sizeof print_buffer - pos, "\r\n");
-  debug_print(print_buffer);
-}
-
-uint8_t NRF_WaitForTX(void) {
-  uint8_t status;
-
-  do {
-    status = NRF_ReadRegister(0x07);
-  } while (!(status & (1 << 5)) && !(status & (1 << 4)));
-
-  NRF_ClearInterrupts();
-
-  return (status & (1 << 5)) != 0;
-}
-
-void NRF_ConfigureReceiver() {
-  NRF_WriteRegister(0x00, 0x0F);
-  NRF_WriteRegister(0x01, 0x01);
-  NRF_WriteRegister(0x02, 0x01);
-  NRF_WriteRegister(0x03, 0x03);
-  NRF_WriteRegister(0x04, 0x23);
-  NRF_WriteRegister(0x05, 0x4C);
-  NRF_WriteRegister(0x06, 0x06);
-  NRF_WriteRegisterBytes(0x0A, rx_address, sizeof(rx_address));
-  NRF_WriteRegister(0x11, 0x10);
-  NRF_ClearInterrupts();
-}
-
-void NRF_ConfigureTransmitter() {
-  NRF_WriteRegister(0x00, 0x0E); // TX mode
-  NRF_WriteRegister(0x01, 0x01);
-  NRF_WriteRegister(0x03, 0x03);
-  NRF_WriteRegister(0x04, 0x23);
-  NRF_WriteRegister(0x05, 0x4C);
-  NRF_WriteRegister(0x06, 0x06);
-  NRF_WriteRegisterBytes(0x0A, rx_address, sizeof(rx_address));
-  NRF_WriteRegisterBytes(0x10, tx_address, sizeof(tx_address));
-}
-
-static uint8_t NRF_ReadStatus(void) {
-  uint8_t command = 0xFF; /* NOP returns STATUS without changing the radio. */
-  uint8_t status = 0;
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-  HAL_SPI_TransmitReceive(&hspi3, &command, &status, 1, 100);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-  return status;
-}
-
-uint32_t num_packets = 0;
-uint8_t tx_payload[16];
-void NRF_GenerateRandomPayload(void) {
-  num_packets++;
-
-  tx_payload[0] = (uint8_t)(num_packets >> 24);
-  tx_payload[1] = (uint8_t)(num_packets >> 16);
-  tx_payload[2] = (uint8_t)(num_packets >> 8);
-  tx_payload[3] = (uint8_t)(num_packets);
-
-  for (int i = 0; i < 12; i++) {
-    tx_payload[i + 4] = (uint8_t)(rand() % 256);
-  }
+    HAL_Delay(2000);
 }
 
 /* USER CODE END PV */
@@ -460,147 +149,11 @@ int main(void)
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
-  // configure magnetometer
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0x3D, // I2C address
-    0x20, // control register 1
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &mag_config1, // data to write
-    1, // length
-    100 // timeout
-  );
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0x3D, // I2C address
-    0x21, // control register 2
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &mag_config2, // data to write
-    1, // length
-    100 // timeout
-  );
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0x3D, // I2C address
-    0x22, // control register 3
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &mag_config3, // data to write
-    1, // length
-    100 // timeout
-  );
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0x3D, // I2C address
-    0x23, // control register 4
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &mag_config4, // data to write
-    1, // length
-    100 // timeout
-  );
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0x3D, // I2C address
-    0x24, // control register 5
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &mag_config5, // data to write
-    1, // length
-    100 // timeout
-  );
+  Configure_Sensors();
+  Configure_Radio(RX_MODE);
+  Configure_GPS();
 
-  // configure gyro
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0xD5, // I2C address
-    0x11, // CTRL2_G
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &gyro_config1, // data to write
-    1, // length
-    100 // timeout
-  );
-
-  // configure accel
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0xD5, // I2C address
-    0x10, // CTRL1_XL
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &accel_config1, // data to write
-    1, // length
-    100 // timeout
-  );
-
-  // IMU shared config
-  HAL_I2C_Mem_Write(
-    &hi2c1, // I2C handle
-    0xD5, // I2C address
-    0x12, // CTRL3_C
-    I2C_MEMADD_SIZE_8BIT, // register size
-    &shared_config1, // data to write
-    1, // length
-    100 // timeout
-  );
-
-  BMP581_WriteRegister(0x36, 0x40);
-  BMP581_WriteRegister(0x37, 0x01);
-
-  NRF_ConfigureReceiver();
-  // NRF_ConfigureTransmitter();
-
-  gps_status = Send_UBX_Frame(gps_config_payload, sizeof(gps_config_payload));
-
-  /* CONFIG.PWR_UP needs at least 1.5 ms before RX operation. */
-  HAL_Delay(2000);
-
-  // RF Debugging
-  /*
-  uint8_t status = NRF_ReadStatus();
-
-  char buffer[64];
-
-  snprintf(buffer, sizeof(buffer),
-          "NRF STATUS: 0x%02X\r\n", status);
-
-  debug_print(buffer);
-
-  HAL_Delay(2000);
-
-  uint8_t config = NRF_ReadRegister(0x00);
-  uint8_t channel = NRF_ReadRegister(0x05);
-  uint8_t rf_setup = NRF_ReadRegister(0x06);
-
-  char buffer_[100];
-
-  snprintf(buffer_, sizeof(buffer_),
-          "CONFIG: %02X | RF_CH: %02X | RF_SETUP: %02X\r\n",
-          config, channel, rf_setup);
-
-  debug_print(buffer_);
-  */
-
-  /* CE is wired to PC1 in this project; high enables continuous RX. */
-  // HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
-
-  //char buffer[128];
-  //snprintf(buffer, sizeof(buffer), "Hello world! Testing serial output.\r\n");
-  //debug_print(buffer);
-
-  debug_print("Hello world! Testing serial output.\r\n");
-  HAL_Delay(2000);
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET);
-  HAL_Delay(1000);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_13, GPIO_PIN_SET);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
-
-  HAL_Delay(1000);
-  if (GPS_StartRx() != HAL_OK) {
-    debug_print("Receive to Idle DMA failed\r\n");
-    Error_Handler();
-  } else {
-    debug_print("Receive to Idle DMA succeeded\r\n");
-  }
-  HAL_Delay(2000);
+  Startup();
 
   /* USER CODE END 2 */
 
@@ -609,172 +162,12 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-    /*
-    mag_status = HAL_I2C_Mem_Read(
-      &hi2c1, // I2C handle
-      0x3D, // I2C address
-      0x28 | 0x80, // register address
-      I2C_MEMADD_SIZE_8BIT, // register size
-      (uint8_t *)mag, // data pointer
-      6, // length
-      100 // timeout
-    ) == HAL_OK ? 0 : -1;
-    if (mag_status != 0) {
-      debug_print("Error reading magnetometer\r\n");
-    } else {
-      int16_t x = (int16_t)((mag[1] << 8) | mag[0]);
-      int16_t y = (int16_t)((mag[3] << 8) | mag[2]);
-      int16_t z = (int16_t)((mag[5] << 8) | mag[4]);
-
-      char buffer[128];
-      snprintf(buffer, sizeof buffer,
-              "Mag X: %d, "
-              "Mag Y: %d, "
-              "Mag Z: %d\r\n",
-              x, y, z);
-      debug_print(buffer);
-    }
-
-    gyro_status = HAL_I2C_Mem_Read(
-      &hi2c1,
-      0xD5,
-      0x22,
-      I2C_MEMADD_SIZE_8BIT,
-      (uint8_t *)gyro,
-      6,
-      100
-    ) == HAL_OK ? 0 : -1;
-    if (gyro_status != 0) {
-      debug_print("Error reading gyro\r\n");
-    } else {
-      int16_t x = (int16_t)((gyro[1] << 8) | gyro[0]);
-      int16_t y = (int16_t)((gyro[3] << 8) | gyro[2]);
-      int16_t z = (int16_t)((gyro[5] << 8) | gyro[4]);
-
-      int16_t x_converted = (int16_t)((float)x * 0.00875);
-      int16_t y_converted = (int16_t)((float)y * 0.00875);
-      int16_t z_converted = (int16_t)((float)z * 0.00875);
-
-      char buffer[128];
-      snprintf(buffer, sizeof buffer,
-              "Gyro X: %d, "
-              "Gyro Y: %d, "
-              "Gyro Z: %d\r\n",
-              x_converted, y_converted, z_converted);
-      debug_print(buffer);
-    }
-    
-    accel_status = HAL_I2C_Mem_Read(
-      &hi2c1,
-      0xD5,
-      0x28,
-      I2C_MEMADD_SIZE_8BIT,
-      (uint8_t *)accel,
-      6,
-      100
-    ) == HAL_OK ? 0 : -1;
-    if (accel_status != 0) {
-      debug_print("Error reading accel\r\n");
-    } else {
-      int16_t x = (int16_t)((accel[1] << 8) | accel[0]);
-      int16_t y = (int16_t)((accel[3] << 8) | accel[2]);
-      int16_t z = (int16_t)((accel[5] << 8) | accel[4]);
-
-      int16_t x_converted = (int16_t)((float)x * 0.061);
-      int16_t y_converted = (int16_t)((float)y * 0.061);
-      int16_t z_converted = (int16_t)((float)z * 0.061);
-
-      char buffer[128];
-      snprintf(buffer, sizeof buffer,
-              "Accel X: %d, "
-              "Accel Y: %d, "
-              "Accel Z: %d\r\n",
-              x_converted, y_converted, z_converted);
-      debug_print(buffer);
-    }
-    */
-    /*
-    bar_status = BMP581_ReadPressure(bar) == HAL_OK ? 0 : -1;
-    if (bar_status != 0) {
-      debug_print("Error reading pressure sensor\r\n");
-    } else {
-      uint32_t raw_pressure = ((uint32_t)bar[2] << 16) | ((uint32_t)bar[1] << 8) | (uint32_t)bar[0];
-      uint16_t pressure_pa = (uint16_t)((raw_pressure / 64.0f) * 100); // pascals
-
-      char buffer[16];
-      snprintf(buffer, sizeof(buffer), "P: %d\r\n", pressure_pa);
-      debug_print(buffer);
-    }
-    */
-    // receiver code
-    /*
-    uint8_t status = NRF_ReadStatus();
-    if ((status & 0x40U) != 0U) { // RX_DR
-      while ((NRF_ReadRegister(0x17) & 0x01U) == 0U) { // RX FIFO not empty
-        uint8_t payload[16];
-        char line[56];
-        NRF_ReadPayload(payload, sizeof(payload));
-        int n = snprintf(line, sizeof(line), "RX:");
-        for (uint8_t i = 0; i < sizeof(payload) && n < (int)sizeof(line) - 4; ++i) {
-          n += snprintf(line + n, sizeof(line) - (size_t)n, " %02X", payload[i]);
-        }
-        snprintf(line + n, sizeof(line) - (size_t)n, "\r\n");
-        debug_print(line);
-      }
-      NRF_ClearInterrupts();
-    }
-    */
-    // transmitter code
-    /*
-    NRF_GenerateRandomPayload();
-    NRF_Transmit(tx_payload, 16);
-
-    HAL_Delay(500);
-    */
-    
-    if (gps_rx_ready) {
-      uint16_t size;
-
-      __disable_irq();
-      size = gps_rx_size;
-      gps_rx_ready = 0;
-      __enable_irq();
-
-      char buffer[GPS_RX_BUFFER_SIZE + 1];
-
-      memcpy(buffer, gps_rx_buffer, size);
-      buffer[size] = '\0';
-
-      GPS_StartRx();
-
-      debug_print(buffer);
-    }
-
-    static uint32_t last_status_tick = 0;
-    if (HAL_GetTick() - last_status_tick >= 1000) {
-      last_status_tick = HAL_GetTick();
-
-      uint32_t err_bits, err_count;
-      __disable_irq();
-      err_bits = gps_uart_error;
-      err_count = gps_error_count;
-      gps_uart_error = 0;
-      __enable_irq();
-
-      char status_buffer[160];
-      snprintf(status_buffer, sizeof(status_buffer),
-               "\r\n[GPS] bytes:%" PRIu32 " | errors:%" PRIu32
-               " err:0x%02" PRIX32 " | rx_start:%d uart_state:0x%02X"
-               " uart_err:0x%02" PRIX32 " dma_left:%lu last_chunk:%u tx:%d\r\n",
-               gps_bytes_total, err_count, err_bits,
-               (int)gps_rx_start_status,
-               (unsigned int)HAL_UART_GetState(&huart6),
-               (uint32_t)HAL_UART_GetError(&huart6),
-               (unsigned long)__HAL_DMA_GET_COUNTER(huart6.hdmarx),
-               (unsigned int)gps_last_rx_size, (int)gps_status);
-      debug_print(status_buffer);
-    }
-    
+    Run_Magnetometer();
+    Run_Gyro();
+    Run_Accel();
+    Run_Barometer();
+    Run_Radio(RX_MODE);
+    Run_GPS();
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
